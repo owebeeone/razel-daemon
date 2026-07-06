@@ -1,0 +1,11 @@
+[package]
+name = "razel-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "razelv4 daemon: the SECOND composition root (joining razel-host) hosting the engine behind the protocol; the shipped multi-call binary links razel-cli-as-library (role: root). SKELETON."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+razel-cli = { path = "../razel-cli", version = "0.1.0" }        # cli-as-LIBRARY — the ratified --batch multi-call shape
+razel-comms = { path = "../razel-comms", version = "0.1.0" }
+razel-host = { path = "../razel-host", version = "0.1.0" }      # ROOT wiring — the engine enters the graph here, never in razel-cli
