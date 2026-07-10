@@ -5,19 +5,24 @@
 //! gate G7 reconcile at this composition root. The `razel-cli` CRATE still cannot name an engine type;
 //! the wall holds at the library seam and there is never a second build implementation.
 //!
-//! SKELETON: the handler echoes (the protocol schema lands later, DR55 C14); the razel-host assembly
-//! surface is referenced so the root wiring is IN the dep graph from inception. No std::process /
-//! std::env here either — exit codes and argv route through the OS seam when the real daemon lands.
+//! The `build` verb's server side is [`razel_daemon::serve_build`] / [`razel_daemon::build_transport`]
+//! (the library). What the shipped bin still lacks in v1: an argv source and a `System` source — the
+//! raw-OS wall bans `std::env` here, and the daemon's allow set names no `System` impl (a real
+//! `System` must arrive through a razel-host constructor that does not exist yet). So the durable
+//! end-to-end proof of `build` is the integration test (`razel-daemon/tests/build_slice.rs`) driving
+//! cli → transport → daemon → host; this bin holds the assembly entry points in the dep graph and
+//! demonstrates the multi-call transport shape with the pre-`build` echo skeleton.
 
 use razel_comms::{CommsError, Event, InMemoryTransport, Request};
 
 fn main() {
-    // The engine enters the dependency graph HERE and only here (root wiring). SKELETON: hold the
-    // assembly entry point; the real handler will answer requests over an engine built by it.
+    // The engine + the build handler enter the dependency graph HERE and only here (root wiring).
     let _host_assembly = razel_host::build_loading_engine;
+    let _build_handler = razel_daemon::build_transport; // the `build` verb's server side (needs a session)
 
-    // The embedded server: an in-memory transport implementing the razel-comms seam. Its handler is
-    // server-side business the client never sees.
+    // The embedded server: an in-memory transport implementing the razel-comms seam. SKELETON handler
+    // (echo) until the bin gains an argv + System source; the real `build` path is exercised by the
+    // integration test through `razel_daemon::build_transport`.
     let transport = InMemoryTransport::new(|req: Request| -> Result<Vec<Event>, CommsError> {
         Ok(vec![Event(req.0)]) // stub: echo
     });

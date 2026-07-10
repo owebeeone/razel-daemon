@@ -9,3 +9,12 @@ license = "MIT OR Apache-2.0"
 razel-cli = { path = "../razel-cli", version = "0.1.0" }        # cli-as-LIBRARY — the ratified --batch multi-call shape
 razel-comms = { path = "../razel-comms", version = "0.1.0" }
 razel-host = { path = "../razel-host", version = "0.1.0" }      # ROOT wiring — the engine enters the graph here, never in razel-cli
+razel-wire-api = { path = "../razel-wire-api", version = "0.1.0" }  # the wire IR the root INTERPRETS (decode the build request); root-only
+
+[features]
+# build-verb slice: passthrough so `cargo test -p razel-daemon --features mutant_build_skips_output_emit`
+# drives the emit-drop mutant through the daemon→host build path (RED via the razel-host emit gate).
+mutant_build_skips_output_emit = ["razel-host/mutant_build_skips_output_emit"]
+
+[dev-dependencies]
+razel-os-api = { path = "../razel-os-api", version = "0.1.0" }  # TEST-only: a recording System fixture for the build-slice integration test
