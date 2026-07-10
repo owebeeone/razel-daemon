@@ -14,7 +14,31 @@ use razel_os_api::{
     ProcessSpec, RawSymlinkTarget, System,
 };
 use std::collections::HashMap;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ──────────────── hang-proof harness (the razel-comms/tests/comms.rs twin) ────────────────
+// This binary shares the blocking-send pattern (`run_call` → `Transport::send` → a blocking
+// `timeout_ms: None` drain of the invocation log): a broken Seal/ProducerStop would park a test forever
+// on the shell's condvar (no clock, nothing wakes it). Every test body runs under `hang_proof`, so a
+// mutant flipping one law makes this binary FAIL (deadline panic), never hang.
+const HANG_DEADLINE: Duration = Duration::from_secs(10);
+
+fn hang_proof<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(body());
+    });
+    match rx.recv_timeout(HANG_DEADLINE) {
+        Ok(v) => v,
+        Err(RecvTimeoutError::Disconnected) => panic!("test body panicked (see the failure output above)"),
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "hang-proof deadline exceeded ({HANG_DEADLINE:?}): a blocking read/send never completed \
+             (a broken Seal/ProducerStop parks the shell's condvar forever) — failing RED instead of hanging"
+        ),
+    }
+}
 
 // ──────────────── a mutable in-memory System whose write_atomic RECORDS (so the emit is observable) ────────────────
 struct TestPolicy;
@@ -112,31 +136,41 @@ fn run_build_cli(session: Arc<razel_host::BuildSession>, pattern: &str) -> Vec<S
 
 #[test]
 fn build_emits_requested_output_to_disk() {
-    // THE headline: `razel build //hello:out.txt` produces hello/out.txt == "hello\n" through the full
-    // stack. Under `mutant_build_skips_output_emit` the emit is dropped, the file is absent, and this reds.
-    let fs = hello_fs();
-    let session = Arc::new(razel_host::BuildSession::new_write(fs.clone(), HostPath::new("/w")));
+    hang_proof(|| {
+        // THE headline: `razel build //hello:out.txt` produces hello/out.txt == "hello\n" through the full
+        // stack. Under `mutant_build_skips_output_emit` the emit is dropped, the file is absent, and this reds.
+        let fs = hello_fs();
+        let session = Arc::new(razel_host::BuildSession::new_write(fs.clone(), HostPath::new("/w")));
 
-    let lines = run_build_cli(session, "//hello:out.txt");
+        let lines = run_build_cli(session, "//hello:out.txt");
 
-    // The emitted file exists on disk with EXACTLY the declared content (real bytes, via write_atomic).
-    assert_eq!(fs.get("/w/hello/out.txt"), Some(b"hello\n".to_vec()),
-        "build must write the declared content to the target's output path");
-    // ...and the client got a rendered event naming what was built (the protocol round-trip is real).
-    assert_eq!(lines.len(), 1, "one output → one event line");
-    assert!(lines[0].contains("hello/out.txt") && lines[0].contains("/w/hello/out.txt"),
-        "the client rendered the built output + its host path, got {:?}", lines[0]);
+        // The emitted file exists on disk with EXACTLY the declared content (real bytes, via write_atomic).
+        assert_eq!(fs.get("/w/hello/out.txt"), Some(b"hello\n".to_vec()),
+            "build must write the declared content to the target's output path");
+        // ...and the client got a rendered event naming what was built (the protocol round-trip is real).
+        assert_eq!(lines.len(), 1, "one output → one event line");
+        assert!(lines[0].contains("hello/out.txt") && lines[0].contains("/w/hello/out.txt"),
+            "the client rendered the built output + its host path, got {:?}", lines[0]);
+    });
 }
 
 #[test]
 fn build_unsupported_pattern_fails_closed() {
-    // v1 accepts only `//pkg:name`. A recursive pattern (`...`) and a bare name are typed fail-closed errors
-    // surfaced through the transport (a CommsError), never a guess or an empty success.
-    let fs = hello_fs();
-    let session = Arc::new(razel_host::BuildSession::new_write(fs, HostPath::new("/w")));
-    let transport = razel_daemon::build_transport(session);
-    for bad in ["//hello:...", "hello", ":out.txt", "//hello"] {
-        let r = razel_cli::run_call(&transport, &["build".to_string(), bad.to_string()]);
-        assert!(r.is_err(), "unsupported pattern '{bad}' must fail the build closed through the transport");
-    }
+    hang_proof(|| {
+        // v1 accepts only `//pkg:name`. A recursive pattern (`...`) and a bare name are fail-closed errors —
+        // now surfaced as a TERMINAL error EVENT (EventKind::error, the ratified structured-error arm), never a
+        // guess, an empty success, or a silently-emitted output. (Reconcile from T10's transport-Err model:
+        // build failures are protocol events, not transport breakage — lockdown §5 renderer update.)
+        let fs = hello_fs();
+        let session = Arc::new(razel_host::BuildSession::new_write(fs.clone(), HostPath::new("/w")));
+        let transport = razel_daemon::build_transport(session);
+        for bad in ["//hello:...", "hello", ":out.txt", "//hello"] {
+            let lines = razel_cli::run_call(&transport, &["build".to_string(), bad.to_string()])
+                .expect("the call itself succeeds; the failure rides a terminal error event");
+            assert!(lines.iter().any(|l| l.starts_with("error:")),
+                "unsupported pattern '{bad}' must surface a terminal error event, got {lines:?}");
+            assert!(fs.get("/w/hello/out.txt").is_none(),
+                "a failed build must never emit an output");
+        }
+    });
 }

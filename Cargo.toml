@@ -2,7 +2,7 @@
 name = "razel-daemon"
 version = "0.1.0"
 edition = "2021"
-description = "razelv4 daemon: the SECOND composition root (joining razel-host) hosting the engine behind the protocol; the shipped multi-call binary links razel-cli-as-library (role: root). SKELETON."
+description = "razelv4 daemon: the SECOND composition root (joining razel-host) hosting the engine behind the protocol; the shipped multi-call binary links razel-cli-as-library + injects DarwinSystem/UdsTransport (role: root)."
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -10,11 +10,12 @@ razel-cli = { path = "../razel-cli", version = "0.1.0" }        # cli-as-LIBRARY
 razel-comms = { path = "../razel-comms", version = "0.1.0" }
 razel-host = { path = "../razel-host", version = "0.1.0" }      # ROOT wiring — the engine enters the graph here, never in razel-cli
 razel-wire-api = { path = "../razel-wire-api", version = "0.1.0" }  # the wire IR the root INTERPRETS (decode the build request); root-only
+razel-os-api = { path = "../razel-os-api", version = "0.1.0" }      # System seam: argv (main reads its command line) + the socket capability
+razel-os-darwin = { path = "../razel-os-darwin", version = "0.1.0" }  # ROOT impl injection: main constructs DarwinSystem (the ratified multi-call shape)
 
 [features]
 # build-verb slice: passthrough so `cargo test -p razel-daemon --features mutant_build_skips_output_emit`
 # drives the emit-drop mutant through the daemon→host build path (RED via the razel-host emit gate).
 mutant_build_skips_output_emit = ["razel-host/mutant_build_skips_output_emit"]
-
-[dev-dependencies]
-razel-os-api = { path = "../razel-os-api", version = "0.1.0" }  # TEST-only: a recording System fixture for the build-slice integration test
+# method_inventory_vs_ir (tests/inventory.rs): a hand-dispatched verb absent from the IR → RED.
+mutant_dispatch_method_not_in_ir = []

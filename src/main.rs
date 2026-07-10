@@ -1,46 +1,82 @@
-//! `razel-daemon` — the SECOND composition root (role `root`, joining `razel-host`): hosts the engine
-//! behind the Request/Event protocol. This is the ratified `--batch` shape (lockdown §5 item 4): the
-//! shipped `razel` binary is THIS daemon-rooted multi-call binary — it links `razel-cli` AS A LIBRARY
-//! and hands it an in-memory `razel_comms::Transport`, so ADR-0006's embedded-server requirement and
-//! gate G7 reconcile at this composition root. The `razel-cli` CRATE still cannot name an engine type;
-//! the wall holds at the library seam and there is never a second build implementation.
-//!
-//! The `build` verb's server side is [`razel_daemon::serve_build`] / [`razel_daemon::build_transport`]
-//! (the library). What the shipped bin still lacks in v1: an argv source and a `System` source — the
-//! raw-OS wall bans `std::env` here, and the daemon's allow set names no `System` impl (a real
-//! `System` must arrive through a razel-host constructor that does not exist yet). So the durable
-//! end-to-end proof of `build` is the integration test (`razel-daemon/tests/build_slice.rs`) driving
-//! cli → transport → daemon → host; this bin holds the assembly entry points in the dep graph and
-//! demonstrates the multi-call transport shape with the pre-`build` echo skeleton.
+//! `razel-daemon` — the shipped multi-call binary (the ratified daemon-rooted shape, lockdown ruling ii).
+//! It is the ONE place impls are injected: it constructs `DarwinSystem`, reads its command line via
+//! `System::args()` (the sanctioned argv capability — the raw-OS wall bans `std::env` here), builds a
+//! `BuildSession` (engine wiring delegated to `razel-host`), and drives the protocol over a `razel-comms`
+//! transport — a real UDS socket (`serve`) or the in-memory embedded server (`batch`, the `--batch` shape).
+//! `razel-cli` is linked AS A LIBRARY and handed the transport; it never constructs a transport or a System,
+//! so the CLIENT_CLOSURE holds and there is never a second build.
 
-use razel_comms::{CommsError, Event, InMemoryTransport, Request};
+use std::sync::Arc;
+
+use razel_comms::{serve_connection, CommsError, Server};
+use razel_host::BuildSession;
+use razel_os_api::{HostPath, System};
+use razel_os_darwin::DarwinSystem;
 
 fn main() {
-    // The engine + the build handler enter the dependency graph HERE and only here (root wiring).
-    let _host_assembly = razel_host::build_loading_engine;
-    let _build_handler = razel_daemon::build_transport; // the `build` verb's server side (needs a session)
+    // Impl injection at the root: the engine + the OS enter the process graph HERE and only here.
+    let sys: Arc<dyn System> = Arc::new(DarwinSystem);
+    let args = sys.args(); // argv via the System seam — never std::env (the wall-forced gap, now sanctioned)
 
-    // The embedded server: an in-memory transport implementing the razel-comms seam. SKELETON handler
-    // (echo) until the bin gains an argv + System source; the real `build` path is exercised by the
-    // integration test through `razel_daemon::build_transport`.
-    let transport = InMemoryTransport::new(|req: Request| -> Result<Vec<Event>, CommsError> {
-        Ok(vec![Event(req.0)]) // stub: echo
-    });
+    match args.get(1).map(String::as_str) {
+        Some("serve") => {
+            let sock = args.get(2).cloned().unwrap_or_else(|| "/tmp/razel.sock".to_string());
+            serve(sys, &sock);
+        }
+        Some("batch") => {
+            let rest: Vec<String> = args.iter().skip(2).cloned().collect(); // e.g. ["build", "//hello:out.txt"]
+            batch(sys, &rest);
+        }
+        _ => {
+            println!("razel-daemon: usage:");
+            println!("  razel-daemon serve <sock>            # serve the protocol over a UDS socket (primary)");
+            println!("  razel-daemon batch build <pattern>   # run one build in-process (the ratified --batch shape)");
+        }
+    }
+}
 
-    // ...handed to the cli-as-library, called MORE THAN ONCE over the one live transport: the
-    // multi-call proof. A second build path does not exist to take.
-    for args in [
-        vec!["ping".to_string(), "multi-call one".to_string()],
-        vec!["ping".to_string(), "multi-call two".to_string()],
-    ] {
-        match razel_cli::run_call(&transport, &args) {
-            Ok(lines) => {
-                for line in lines {
-                    println!("razel-daemon> {line}");
+/// A build session rooted at the current working directory (read through the System seam).
+fn workspace_session(sys: Arc<dyn System>) -> Arc<BuildSession> {
+    let root = sys.cwd().unwrap_or_else(|_| HostPath::new("."));
+    Arc::new(BuildSession::new_write(sys, root))
+}
+
+/// The `--batch` path: an in-memory transport over the SAME server dispatch, driven by cli-as-library.
+fn batch(sys: Arc<dyn System>, args: &[String]) {
+    let transport = razel_daemon::build_transport(workspace_session(sys));
+    match razel_cli::run_call(&transport, args) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Err(e) => eprintln!("razel-daemon: call failed (typed, fail-closed): {e:?}"),
+    }
+}
+
+/// The primary path: serve the protocol over a real UDS socket (sequential connections in v1; a real
+/// server spawns a worker per connection — additive).
+fn serve(sys: Arc<dyn System>, sock: &str) {
+    let server: Arc<dyn Server> = Arc::new(razel_daemon::BuildServer::new(workspace_session(sys.clone())));
+    let listener = match sys.uds_bind_listen(&HostPath::new(sock.to_string())) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("razel-daemon: bind {sock} failed: {e:?}");
+            return;
+        }
+    };
+    println!("razel-daemon: serving on {sock}");
+    loop {
+        match sys.uds_accept(&listener) {
+            Ok(stream) => {
+                if let Err(e) = serve_connection(sys.clone(), stream, server.clone()) {
+                    if !matches!(e, CommsError::Closed) {
+                        eprintln!("razel-daemon: connection error: {e:?}");
+                    }
                 }
             }
             Err(e) => {
-                println!("razel-daemon> call failed (typed, fail-closed): {e:?}");
+                eprintln!("razel-daemon: accept failed: {e:?}");
                 return;
             }
         }
