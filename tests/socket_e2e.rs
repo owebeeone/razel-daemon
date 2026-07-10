@@ -110,6 +110,57 @@ fn socket_build_emits_output_over_real_uds() {
     });
 }
 
+// The `//genrule:out.txt` fixture — a real .bzl declaring a SPAWN action that runs a REAL subprocess
+// (`/bin/sh -c '/bin/cat genrule/in.txt > genrule/out.txt'`), the mixed-strategy twin of the write-action
+// `//hello` fixture above. Its input is a real source file, staged to a private exec root by the daemon's
+// LocalSpawnStrategy, cat'd, collected, and emitted to disk.
+const GENRULE_RULES: &[u8] = b"NumberInfo = provider(\"NumberInfo\", fields = [\"x\"])\n\
+def _impl(ctx):\n\
+\x20   declare_action(mnemonic = \"Genrule\", argv = [\"/bin/sh\", \"-c\", \"/bin/cat genrule/in.txt > genrule/out.txt\"], outputs = [\"genrule/out.txt\"], inputs = [\"genrule/in.txt\"])\n\
+\x20   return [NumberInfo(x = 1)]\n\
+my_rule = rule(implementation = _impl, attrs = {})\n";
+const GENRULE_IN: &[u8] = b"genrule input carried over the socket\n";
+
+fn write_genrule_fixture(sys: &dyn System, root: &str) {
+    sys.write_atomic(&HostPath::new(format!("{root}/genrule/rules.bzl")), GENRULE_RULES).expect("write rules.bzl");
+    sys.write_atomic(&HostPath::new(format!("{root}/genrule/BUILD.bazel")), b"load(\":rules.bzl\", \"my_rule\")\nmy_rule(name = \"out.txt\")\n").expect("write BUILD.bazel");
+    sys.write_atomic(&HostPath::new(format!("{root}/genrule/in.txt")), GENRULE_IN).expect("write in.txt");
+}
+
+#[test]
+fn socket_build_runs_real_subprocess_genrule() {
+    hang_proof(|| {
+        // THE socket twin of the real-execution proof: `razel build //genrule:out.txt` over an ACTUAL UDS
+        // socket runs a REAL subprocess (the daemon's `BuildSession::new_local` → DispatchStrategy →
+        // LocalSpawnStrategy over `DarwinSystem`) and emits the produced file to real disk.
+        let sys: Arc<dyn System> = Arc::new(DarwinSystem);
+        let u = unique();
+        let root = format!("/tmp/razel-genrule-e2e-{u}");
+        let sock = format!("/tmp/razel-genrule-e2e-{u}.sock");
+        write_genrule_fixture(sys.as_ref(), &root);
+
+        // new_local wires the DISPATCHING strategy (write-actions → WriteStrategy; spawn-actions → the REAL
+        // LocalSpawnStrategy) — the daemon never names a strategy, one injected seam (no daemon rewrite).
+        let session = Arc::new(BuildSession::new_local(sys.clone(), HostPath::new(root.clone())));
+        let server: Arc<dyn Server> = Arc::new(BuildServer::new(session));
+        let listener = sys.uds_bind_listen(&HostPath::new(sock.clone())).expect("bind");
+        let handle = serve_one(sys.clone(), listener, server);
+
+        let transport = UdsTransport::connect(sys.clone(), &HostPath::new(sock.clone()), "razel-cli-test").expect("connect + hello");
+        let lines = razel_cli::run_call(&transport, &["build".into(), "//genrule:out.txt".into()]).expect("build call");
+
+        // The genrule's REAL subprocess produced the file on REAL disk with EXACTLY the expected content.
+        let out = sys.read(&HostPath::new(format!("{root}/genrule/out.txt"))).expect("read emitted output");
+        assert_eq!(out, GENRULE_IN.to_vec(),
+            "the genrule ran a REAL subprocess over UDS (cat in > out) and emitted the produced bytes to disk");
+        assert_eq!(lines.len(), 1, "one output → one event line, got {lines:?}");
+        assert!(lines[0].contains("genrule/out.txt"), "the client rendered the built output: {:?}", lines[0]);
+
+        drop(transport); // closes the socket → serve_connection ends
+        handle.join().expect("server thread joins");
+    });
+}
+
 #[test]
 fn uds_and_batch_equivalent() {
     hang_proof(|| {
