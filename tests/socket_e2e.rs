@@ -325,6 +325,98 @@ fn socket_build_compiles_and_links_rust_over_uds() {
     });
 }
 
+// ──────────────── the SELF-HOST socket twin (rust-rules wave 2) ────────────────
+// `razel build //razel-wire-cbor:razel_wire_cbor` over an ACTUAL UDS socket — razel building its OWN real
+// crates (the deepest fully-in-workspace chain of razel-cli's closure: wire-cbor → wire-api → core) through
+// the daemon. The fixture is a STAGED COPY of the real committed files (rules/rust/rust.bzl, per-crate
+// BUILD.bazel, real srcs incl. the nested src/protocol/generated.rs module) so the emit lands in a private
+// temp root, never in the repo. Composes wave 2 end-to-end: multi-file staging + transitive rlib
+// propagation + the //pkg ruleset load + the rust toolchain — over the socket, no daemon rewrite.
+
+/// The real committed files of the self-host chain (read from the repo, staged to the temp root).
+const SELF_HOST_CHAIN_FILES: &[&str] = &[
+    "rules/rust/rust.bzl",
+    "razel-core/BUILD.bazel",
+    "razel-core/src/lib.rs",
+    "razel-core/src/mock.rs",
+    "razel-wire-api/BUILD.bazel",
+    "razel-wire-api/src/lib.rs",
+    "razel-wire-api/src/cbor.rs",
+    "razel-wire-api/src/protocol.rs",
+    "razel-wire-api/src/protocol/generated.rs",
+    "razel-wire-cbor/BUILD.bazel",
+    "razel-wire-cbor/src/lib.rs",
+];
+
+/// The repo root: `CARGO_MANIFEST_DIR` is `<repo>/razel-daemon`; strip the last segment (pure string).
+fn self_host_repo_root() -> String {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    match manifest.rfind('/') {
+        Some(i) => manifest[..i].to_string(),
+        None => manifest.to_string(),
+    }
+}
+
+/// Stage the chain into `root` through the System seam (`write_atomic` materializes the nested dirs).
+fn stage_self_host_chain(sys: &dyn System, root: &str) {
+    let repo = self_host_repo_root();
+    for rel in SELF_HOST_CHAIN_FILES {
+        let bytes = sys
+            .read(&HostPath::new(format!("{repo}/{rel}")))
+            .unwrap_or_else(|e| panic!("read repo file {rel}: {e:?}"));
+        sys.write_atomic(&HostPath::new(format!("{root}/{rel}")), &bytes)
+            .unwrap_or_else(|e| panic!("stage {rel}: {e:?}"));
+    }
+}
+
+#[test]
+fn socket_build_self_hosts_wire_cbor_chain_over_uds() {
+    hang_proof_within(RUST_HANG_DEADLINE, || {
+        // THE self-host socket twin: three REAL rustc compiles of razel's OWN crates, driven end-to-end
+        // through razel_cli::run_call → UDS → BuildServer → BuildSession::new_local_rust, the headline
+        // in-workspace target's rlib emitted to real disk (ar magic asserted).
+        let sys: Arc<dyn System> = Arc::new(DarwinSystem);
+        if let Err(e) = razel_host::rust_toolchain::discover_rustc(sys.as_ref()) {
+            eprintln!("SKIP self-host socket twin: no rustc discoverable on this machine: {e:?}");
+            return;
+        }
+        let u = unique();
+        let root = format!("/tmp/razel-selfhost-e2e-{u}");
+        let sock = format!("/tmp/razel-selfhost-e2e-{u}.sock");
+        stage_self_host_chain(sys.as_ref(), &root);
+
+        let session = Arc::new(
+            BuildSession::new_local_rust(sys.clone(), HostPath::new(root.clone()))
+                .expect("rustc discovered + rust toolchain registered"),
+        );
+        let server: Arc<dyn Server> = Arc::new(BuildServer::new(session));
+        let listener = sys.uds_bind_listen(&HostPath::new(sock.clone())).expect("bind");
+        let handle = serve_one(sys.clone(), listener, server);
+
+        let transport =
+            UdsTransport::connect(sys.clone(), &HostPath::new(sock.clone()), "razel-cli-test").expect("connect + hello");
+        let lines = razel_cli::run_call(&transport, &["build".into(), "//razel-wire-cbor:razel_wire_cbor".into()])
+            .expect("build call");
+        assert_eq!(lines.len(), 1, "one default output (the target's own rlib) → one event line, got {lines:?}");
+        assert!(
+            lines[0].contains("razel-wire-cbor/librazel_wire_cbor.rlib"),
+            "the client rendered the self-hosted rlib: {:?}",
+            lines[0]
+        );
+
+        // The emitted rlib on REAL disk is REAL rustc output (ar magic) — razel compiled its own codec impl
+        // (and, upstream of it, its own wire-api and core) over the socket.
+        let rlib = sys
+            .read(&HostPath::new(format!("{root}/razel-wire-cbor/librazel_wire_cbor.rlib")))
+            .expect("read the emitted self-host rlib");
+        assert!(rlib.starts_with(b"!<arch>"), "the emitted self-host rlib is a real ar archive");
+
+        drop(transport); // closes the socket → serve_connection ends
+        handle.join().expect("server thread joins");
+        let _ = sys.remove_dir_all(&HostPath::new(root));
+    });
+}
+
 #[test]
 fn uds_and_batch_equivalent() {
     hang_proof(|| {
