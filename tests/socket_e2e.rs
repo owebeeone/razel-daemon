@@ -33,19 +33,27 @@ use razel_wire_api::protocol::generated as gen;
 /// bounded, so a wedged blocking read becomes a terminating RED instead of a hang.
 const HANG_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Deadline for the RUST socket twin — real rustc compiles + links run inside it (wider than the
+/// engine-only builds, still bounded).
+const RUST_HANG_DEADLINE: Duration = Duration::from_secs(120);
+
 /// Run the test body on a worker thread and require it to finish within [`HANG_DEADLINE`]. On timeout the
 /// TEST thread panics (terminating failure); a worker panic (normal assertion failure) propagates as a
 /// failure with its own message already printed. The parked worker leaks and is reaped at process exit.
 fn hang_proof<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    hang_proof_within(HANG_DEADLINE, body)
+}
+
+fn hang_proof_within<T: Send + 'static>(deadline: Duration, body: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(body());
     });
-    match rx.recv_timeout(HANG_DEADLINE) {
+    match rx.recv_timeout(deadline) {
         Ok(v) => v,
         Err(RecvTimeoutError::Disconnected) => panic!("test body panicked (see the failure output above)"),
         Err(RecvTimeoutError::Timeout) => panic!(
-            "hang-proof deadline exceeded ({HANG_DEADLINE:?}): a blocking read/send never completed \
+            "hang-proof deadline exceeded ({deadline:?}): a blocking read/send never completed \
              (a broken Seal/ProducerStop parks the shell's condvar forever) — failing RED instead of hanging"
         ),
     }
@@ -155,6 +163,162 @@ fn socket_build_runs_real_subprocess_genrule() {
             "the genrule ran a REAL subprocess over UDS (cat in > out) and emitted the produced bytes to disk");
         assert_eq!(lines.len(), 1, "one output → one event line, got {lines:?}");
         assert!(lines[0].contains("genrule/out.txt"), "the client rendered the built output: {:?}", lines[0]);
+
+        drop(transport); // closes the socket → serve_connection ends
+        handle.join().expect("server thread joins");
+    });
+}
+
+// The `//hello_rs:hello_bin` fixture — the RUST-RULES socket twin: a real cross-package ruleset
+// (`rules/rust/rust.bzl`, loaded via the `//pkg:file.bzl` form), a `rust_library` compiled by REAL rustc
+// into an rlib, and a `rust_binary` linking it via `--extern` (its dep rlib input resolved through the
+// files-chaining map). The daemon session is `BuildSession::new_local_rust` — rustc discovered at the
+// composition root, the "rust" toolchain registered, the session configuration set — no daemon rewrite.
+const RUST_BZL: &str = r#"def _pkg(label):
+    return label.split(":")[0][2:]
+
+def _name(label):
+    return label.split(":")[1]
+
+def _one_src(ctx):
+    if ctx.attr.srcs == None or len(ctx.attr.srcs) != 1:
+        fail("rust rules support exactly ONE src per target in this wave: " + ctx.label)
+    return _pkg(ctx.label) + "/" + ctx.attr.srcs[0]
+
+def _extern_args(ctx):
+    flags = []
+    inputs = []
+    dirs = []
+    for d in ctx.attr.deps:
+        for f in d[DefaultInfo].files:
+            parts = f.split("/")
+            base = parts[-1]
+            if not base.startswith("lib") or not base.endswith(".rlib"):
+                fail("rust dep file is not an rlib: " + f)
+            crate = base[3:-5]
+            flags += ["--extern", crate + "=" + f]
+            dir = "/".join(parts[:-1]) if len(parts) > 1 else "."
+            if dir not in dirs:
+                dirs += [dir]
+                flags += ["-L", "dependency=" + dir]
+            inputs += [f]
+    return flags, inputs
+
+def _rust_library_impl(ctx):
+    name = _name(ctx.label)
+    src = _one_src(ctx)
+    out = _pkg(ctx.label) + "/lib" + name + ".rlib"
+    flags, dep_inputs = _extern_args(ctx)
+    tc = ctx.toolchains["rust"]
+    declare_action(
+        mnemonic = "Rustc",
+        argv = [tc.rustc, "--edition=2021", "--crate-type=rlib", "--crate-name", name, src, "-o", out] + flags,
+        inputs = [src] + dep_inputs,
+        outputs = [out],
+        env = {"PATH": "/usr/bin:/bin"},
+    )
+    return [DefaultInfo(files = [out])]
+
+def _rust_binary_impl(ctx):
+    name = _name(ctx.label)
+    src = _one_src(ctx)
+    out = _pkg(ctx.label) + "/" + name
+    flags, dep_inputs = _extern_args(ctx)
+    tc = ctx.toolchains["rust"]
+    declare_action(
+        mnemonic = "Rustc",
+        argv = [tc.rustc, "--edition=2021", "--crate-type=bin", "--crate-name", name, src, "-o", out] + flags,
+        inputs = [src] + dep_inputs,
+        outputs = [out],
+        env = {"PATH": "/usr/bin:/bin"},
+    )
+    return [DefaultInfo(files = [out])]
+
+rust_library = rule(
+    implementation = _rust_library_impl,
+    attrs = {"srcs": attr.string_list(), "deps": attr.label_list()},
+    toolchains = ["rust"],
+)
+
+rust_binary = rule(
+    implementation = _rust_binary_impl,
+    attrs = {"srcs": attr.string_list(), "deps": attr.label_list()},
+    toolchains = ["rust"],
+)
+"#;
+
+fn write_rust_fixture(sys: &dyn System, root: &str) {
+    sys.write_atomic(&HostPath::new(format!("{root}/rules/rust/rust.bzl")), RUST_BZL.as_bytes())
+        .expect("write rust.bzl");
+    sys.write_atomic(
+        &HostPath::new(format!("{root}/hello_rs/BUILD.bazel")),
+        b"load(\"//rules/rust:rust.bzl\", \"rust_binary\", \"rust_library\")\n\
+          rust_library(name = \"hello_lib\", srcs = [\"hello_lib.rs\"])\n\
+          rust_binary(name = \"hello_bin\", srcs = [\"main.rs\"], deps = [\":hello_lib\"])\n",
+    )
+    .expect("write BUILD.bazel");
+    sys.write_atomic(
+        &HostPath::new(format!("{root}/hello_rs/hello_lib.rs")),
+        b"pub fn greet() -> String {\n    \"hello over the socket\".to_string()\n}\n",
+    )
+    .expect("write hello_lib.rs");
+    sys.write_atomic(
+        &HostPath::new(format!("{root}/hello_rs/main.rs")),
+        b"fn main() {\n    println!(\"{}\", hello_lib::greet());\n}\n",
+    )
+    .expect("write main.rs");
+}
+
+#[test]
+fn socket_build_compiles_and_links_rust_over_uds() {
+    hang_proof_within(RUST_HANG_DEADLINE, || {
+        // THE rust-rules socket twin: `razel build //hello_rs:hello_bin` over an ACTUAL UDS socket compiles
+        // the rlib and links the binary with REAL rustc subprocesses (daemon-side LocalSpawnStrategy), emits
+        // the binary to real disk, and the test RUNS it via System::spawn — asserting its stdout file + exit.
+        let sys: Arc<dyn System> = Arc::new(DarwinSystem);
+        if let Err(e) = razel_host::rust_toolchain::discover_rustc(sys.as_ref()) {
+            eprintln!("SKIP socket rust twin: no rustc discoverable on this machine: {e:?}");
+            return;
+        }
+        let u = unique();
+        let root = format!("/tmp/razel-rust-e2e-{u}");
+        let sock = format!("/tmp/razel-rust-e2e-{u}.sock");
+        write_rust_fixture(sys.as_ref(), &root);
+
+        let session = Arc::new(
+            BuildSession::new_local_rust(sys.clone(), HostPath::new(root.clone()))
+                .expect("rustc discovered + rust toolchain registered"),
+        );
+        let server: Arc<dyn Server> = Arc::new(BuildServer::new(session));
+        let listener = sys.uds_bind_listen(&HostPath::new(sock.clone())).expect("bind");
+        let handle = serve_one(sys.clone(), listener, server);
+
+        let transport =
+            UdsTransport::connect(sys.clone(), &HostPath::new(sock.clone()), "razel-cli-test").expect("connect + hello");
+        let lines =
+            razel_cli::run_call(&transport, &["build".into(), "//hello_rs:hello_bin".into()]).expect("build call");
+        assert_eq!(lines.len(), 1, "one output → one event line, got {lines:?}");
+        assert!(lines[0].contains("hello_rs/hello_bin"), "the client rendered the built binary: {:?}", lines[0]);
+
+        // The emitted binary EXISTS on real disk; chmod it executable and RUN it (System::spawn — never
+        // std::process), asserting the exit code and the stdout file carry the LIB's linked-in string.
+        let spec = razel_os_api::ProcessSpec {
+            program: HostPath::new("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "/bin/chmod +x hello_rs/hello_bin && ./hello_rs/hello_bin > hello_rs/run_out.txt".into(),
+            ],
+            env: razel_os_api::EnvMap::new(),
+            cwd: HostPath::new(root.clone()),
+        };
+        let status = sys.spawn(&spec).expect("run the built rust binary");
+        assert_eq!(status.code, 0, "the rust binary built over the socket runs and exits zero");
+        let out = sys.read(&HostPath::new(format!("{root}/hello_rs/run_out.txt"))).expect("read the run stdout file");
+        assert_eq!(
+            out,
+            b"hello over the socket\n".to_vec(),
+            "the binary prints the rust_library's string — compiled + --extern-linked over UDS"
+        );
 
         drop(transport); // closes the socket → serve_connection ends
         handle.join().expect("server thread joins");
