@@ -1,0 +1,43 @@
+# razel-daemon/BUILD.bazel — THE fat product target (T19-P3). The shipped binary is `razel` (client + daemon
+# multi-call, like `bazel`); its closure is the WHOLE self-host: ~14 first-party crates + taut-shape + the
+# ~150-crate vendored third-party tree (reached through razel-host → razel-bzl-starlark → starlark). razel and
+# real Bazel both build `//razel-daemon:razel`.
+#
+# Split matching the package's Cargo targets: a `razel_daemon` LIBRARY (lib.rs + client.rs — the connect-or-
+# launch client path + the BuildServer) and the `razel` BINARY (main.rs) that links it and injects the
+# DarwinSystem at the root. main.rs `use`s razel_daemon (the lib) + razel-cli/comms/host/os-api/os-darwin.
+load("//rules/rust:rust.bzl", "rust_binary", "rust_library")
+
+# The daemon-as-LIBRARY: the client build-driver + the server. lib.rs/client.rs reach cli/comms/host/os-api/
+# wire-api (the wire IR the server decodes).
+rust_library(
+    name = "razel_daemon",
+    srcs = [
+        "src/lib.rs",  # crate root (listed first)
+        "src/client.rs",
+    ],
+    deps = [
+        "//razel-cli:razel_cli",
+        "//razel-comms:razel_comms",
+        "//razel-host:razel_host",
+        "//razel-os-api:razel_os_api",
+        "//razel-wire-api:razel_wire_api",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# The shipped product binary. name = "razel" (Cargo's `[[bin]] name = "razel"`, path src/main.rs). The
+# SECOND composition root: main.rs constructs DarwinSystem (razel-os-darwin) + drives the client/server.
+rust_binary(
+    name = "razel",
+    srcs = ["src/main.rs"],  # crate root (single-file bin; it uses razel_daemon::client from the lib)
+    deps = [
+        ":razel_daemon",
+        "//razel-cli:razel_cli",
+        "//razel-comms:razel_comms",
+        "//razel-host:razel_host",
+        "//razel-os-api:razel_os_api",
+        "//razel-os-darwin:razel_os_darwin",
+    ],
+    visibility = ["//visibility:public"],
+)

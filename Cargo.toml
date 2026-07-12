@@ -5,6 +5,11 @@ edition = "2021"
 description = "razelv4 daemon: the SECOND composition root (joining razel-host) hosting the engine behind the protocol; the shipped multi-call binary links razel-cli-as-library + injects DarwinSystem/UdsTransport (role: root)."
 license = "MIT OR Apache-2.0"
 
+# The shipped ONE binary is `razel` (client + daemon, like `bazel`); the crate stays `razel-daemon`.
+[[bin]]
+name = "razel"
+path = "src/main.rs"
+
 [dependencies]
 razel-cli = { path = "../razel-cli", version = "0.1.0" }        # cli-as-LIBRARY — the ratified --batch multi-call shape
 razel-comms = { path = "../razel-comms", version = "0.1.0" }
@@ -19,3 +24,8 @@ razel-os-darwin = { path = "../razel-os-darwin", version = "0.1.0" }  # ROOT imp
 mutant_build_skips_output_emit = ["razel-host/mutant_build_skips_output_emit"]
 # method_inventory_vs_ir (tests/inventory.rs): a hand-dispatched verb absent from the IR → RED.
 mutant_dispatch_method_not_in_ir = []
+# T18 autolaunch mutants (tests/autolaunch.rs) — the connect-or-launch client path:
+#   mutant_client_spawns_daemon_per_build   → warm_build_reuses_the_daemon (client always launches → 2 daemons)
+#   mutant_autolaunch_absorbs_connect_failure → autolaunch_connect_failure_fails_closed (absorbs → fake success)
+mutant_client_spawns_daemon_per_build = []
+mutant_autolaunch_absorbs_connect_failure = []

@@ -9,22 +9,35 @@
 //! to `razel-host` — it never names an engine / exec-api / action type. Events flow through the taut-shape
 //! log shell: `Accepted` is record #1, the terminal `Result`/`Error` is followed by `Seal`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use razel_comms::{CommsError, Event, LogReadRequest, LogReadResponse, LogRegistry, Request, Reply, Server};
 use razel_host::BuildSession;
 use razel_wire_api::protocol::generated as gen;
 
-/// The daemon's build server: one session behind the protocol + a per-invocation event log registry.
+pub mod client;
+
+/// The daemon's build server: one session behind the protocol + a per-invocation event log registry + a
+/// shutdown latch (a `shutdown` request sets it; the serve loop breaks after the connection, so the daemon
+/// process exits — the mechanism a client uses to stop a warm daemon; reuses the IR `ShutdownRequest`, no
+/// new wire types).
 pub struct BuildServer {
     session: Arc<BuildSession>,
     logs: LogRegistry,
     server_version: String,
+    shutdown: AtomicBool,
 }
 
 impl BuildServer {
     pub fn new(session: Arc<BuildSession>) -> Self {
-        BuildServer { session, logs: LogRegistry::new(), server_version: env_version() }
+        BuildServer { session, logs: LogRegistry::new(), server_version: env_version(), shutdown: AtomicBool::new(false) }
+    }
+
+    /// Has a `shutdown` request latched? The serve loop checks this after each connection and breaks to
+    /// exit the daemon process (graceful — the in-flight connection was already served).
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
     }
 
     /// The hello negotiation: protocol intersection. v1 speaks protocol 1; no overlap → typed VersionMismatch.
@@ -67,7 +80,7 @@ impl BuildServer {
                 log.push_payload(Event::stream_payload(&event_kind(gen::EventKind::Error, |ev| {
                     ev.error = Some(gen::ProtocolError {
                         code: gen::ProtocolErrorCode::BuildFailed,
-                        detail: Some(format!("build //{pattern} failed: {e:?}")),
+                        detail: Some(format!("build {pattern} failed: {e:?}")),
                     });
                 })));
             }
@@ -96,7 +109,12 @@ impl Server for BuildServer {
             Request::Ping => Reply::Ack(Event::Pong(gen::Pong { token: None })),
             // v1 builds run synchronously, so there is nothing in-flight to cancel.
             Request::Cancel(c) => Reply::Ack(Event::CancelAck(gen::CancelAck { invocation_id: c.invocation_id, accepted: false })),
-            Request::Shutdown(s) => Reply::Ack(Event::ShutdownAck(gen::ShutdownAck { draining: s.drain })),
+            Request::Shutdown(s) => {
+                // Latch shutdown: the serve loop breaks after this connection, so the daemon process exits
+                // (the mechanism a client uses to stop a warm daemon). The IR `drain` semantics are a residual.
+                self.shutdown.store(true, Ordering::SeqCst);
+                Reply::Ack(Event::ShutdownAck(gen::ShutdownAck { draining: s.drain }))
+            }
         })
     }
 

@@ -62,7 +62,8 @@ fn hang_proof_within<T: Send + 'static>(deadline: Duration, body: impl FnOnce() 
 // The `//hello:out.txt` fixture — a real .bzl impl declaring a write-action producing hello/out.txt.
 const HELLO_RULES: &[u8] = b"NumberInfo = provider(\"NumberInfo\", fields = [\"x\"])\n\
 def _impl(ctx):\n\
-\x20   write_file(output = \"hello/out.txt\", content = \"hello\\n\")\n\
+\x20   out = ctx.actions.declare_file(\"out.txt\")\n\
+\x20   ctx.actions.write(output = out, content = \"hello\\n\")\n\
 \x20   return [NumberInfo(x = 1)]\n\
 my_rule = rule(implementation = _impl, attrs = {})\n";
 const HELLO_BUILD: &[u8] = b"load(\":rules.bzl\", \"my_rule\")\nmy_rule(name = \"out.txt\")\n";
@@ -124,7 +125,7 @@ fn socket_build_emits_output_over_real_uds() {
 // LocalSpawnStrategy, cat'd, collected, and emitted to disk.
 const GENRULE_RULES: &[u8] = b"NumberInfo = provider(\"NumberInfo\", fields = [\"x\"])\n\
 def _impl(ctx):\n\
-\x20   declare_action(mnemonic = \"Genrule\", argv = [\"/bin/sh\", \"-c\", \"/bin/cat genrule/in.txt > genrule/out.txt\"], outputs = [\"genrule/out.txt\"], inputs = [\"genrule/in.txt\"])\n\
+\x20   ctx.actions.run(mnemonic = \"Genrule\", executable = \"/bin/sh\", arguments = [\"-c\", \"/bin/cat genrule/in.txt > genrule/out.txt\"], outputs = [\"genrule/out.txt\"], inputs = [\"genrule/in.txt\"])\n\
 \x20   return [NumberInfo(x = 1)]\n\
 my_rule = rule(implementation = _impl, attrs = {})\n";
 const GENRULE_IN: &[u8] = b"genrule input carried over the socket\n";
@@ -174,77 +175,79 @@ fn socket_build_runs_real_subprocess_genrule() {
 // into an rlib, and a `rust_binary` linking it via `--extern` (its dep rlib input resolved through the
 // files-chaining map). The daemon session is `BuildSession::new_local_rust` — rustc discovered at the
 // composition root, the "rust" toolchain registered, the session configuration set — no daemon rewrite.
-const RUST_BZL: &str = r#"def _pkg(label):
-    return label.split(":")[0][2:]
+const RUST_BZL: &str = r#"RustInfo = provider(
+    doc = "Transitive rlib propagation for the hand-written rust ruleset.",
+    fields = {"crate_name": "", "rlib": "", "transitive_rlibs": ""},
+)
 
-def _name(label):
-    return label.split(":")[1]
+_RUST_ENV = {"PATH": "/usr/bin:/bin"}
 
-def _one_src(ctx):
-    if ctx.attr.srcs == None or len(ctx.attr.srcs) != 1:
-        fail("rust rules support exactly ONE src per target in this wave: " + ctx.label)
-    return _pkg(ctx.label) + "/" + ctx.attr.srcs[0]
-
-def _extern_args(ctx):
-    flags = []
-    inputs = []
-    dirs = []
-    for d in ctx.attr.deps:
-        for f in d[DefaultInfo].files:
-            parts = f.split("/")
-            base = parts[-1]
-            if not base.startswith("lib") or not base.endswith(".rlib"):
-                fail("rust dep file is not an rlib: " + f)
-            crate = base[3:-5]
-            flags += ["--extern", crate + "=" + f]
-            dir = "/".join(parts[:-1]) if len(parts) > 1 else "."
-            if dir not in dirs:
-                dirs += [dir]
-                flags += ["-L", "dependency=" + dir]
-            inputs += [f]
-    return flags, inputs
+def _compile(ctx, crate_type, out):
+    tc = ctx.toolchains["//rules/rust:toolchain_type"]
+    srcs = ctx.files.srcs
+    if not srcs:
+        fail("rust rule needs at least one src (crate root listed first): %s" % ctx.label)
+    crate_root = srcs[0]
+    extern_args = []
+    dep_transitive = []
+    for dep in ctx.attr.deps:
+        info = dep[RustInfo]
+        extern_args.append("--extern")
+        extern_args.append("%s=%s" % (info.crate_name, info.rlib.path))
+        dep_transitive.append(info.transitive_rlibs)
+    dep_rlibs = depset(transitive = dep_transitive)
+    lib_dir_args = []
+    seen = {}
+    for f in dep_rlibs.to_list():
+        d = f.dirname
+        if d not in seen:
+            seen[d] = True
+            lib_dir_args.append("-L")
+            lib_dir_args.append("dependency=%s" % d)
+    args = ctx.actions.args()
+    args.add("--edition=2021")
+    args.add("--crate-type=" + crate_type)
+    args.add("--crate-name", ctx.label.name)
+    args.add(crate_root.path)
+    args.add("-o", out.path)
+    args.add_all(extern_args)
+    args.add_all(lib_dir_args)
+    ctx.actions.run(
+        executable = tc.rustc,
+        arguments = [args],
+        inputs = depset(direct = srcs, transitive = dep_transitive),
+        outputs = [out],
+        mnemonic = "Rustc",
+        env = _RUST_ENV,
+        use_default_shell_env = False,
+    )
 
 def _rust_library_impl(ctx):
-    name = _name(ctx.label)
-    src = _one_src(ctx)
-    out = _pkg(ctx.label) + "/lib" + name + ".rlib"
-    flags, dep_inputs = _extern_args(ctx)
-    tc = ctx.toolchains["rust"]
-    declare_action(
-        mnemonic = "Rustc",
-        argv = [tc.rustc, "--edition=2021", "--crate-type=rlib", "--crate-name", name, src, "-o", out] + flags,
-        inputs = [src] + dep_inputs,
-        outputs = [out],
-        env = {"PATH": "/usr/bin:/bin"},
+    out = ctx.actions.declare_file("lib%s.rlib" % ctx.label.name)
+    _compile(ctx, "rlib", out)
+    transitive = depset(
+        direct = [out],
+        transitive = [dep[RustInfo].transitive_rlibs for dep in ctx.attr.deps],
     )
-    return [DefaultInfo(files = [out])]
+    return [
+        DefaultInfo(files = depset([out])),
+        RustInfo(crate_name = ctx.label.name, rlib = out, transitive_rlibs = transitive),
+    ]
 
 def _rust_binary_impl(ctx):
-    name = _name(ctx.label)
-    src = _one_src(ctx)
-    out = _pkg(ctx.label) + "/" + name
-    flags, dep_inputs = _extern_args(ctx)
-    tc = ctx.toolchains["rust"]
-    declare_action(
-        mnemonic = "Rustc",
-        argv = [tc.rustc, "--edition=2021", "--crate-type=bin", "--crate-name", name, src, "-o", out] + flags,
-        inputs = [src] + dep_inputs,
-        outputs = [out],
-        env = {"PATH": "/usr/bin:/bin"},
-    )
-    return [DefaultInfo(files = [out])]
+    out = ctx.actions.declare_file(ctx.label.name)
+    _compile(ctx, "bin", out)
+    return [DefaultInfo(files = depset([out]), executable = out)]
 
-rust_library = rule(
-    implementation = _rust_library_impl,
-    attrs = {"srcs": attr.string_list(), "deps": attr.label_list()},
-    toolchains = ["rust"],
-)
+_ATTRS = {
+    "srcs": attr.label_list(allow_files = [".rs"]),
+    "deps": attr.label_list(providers = [RustInfo]),
+}
 
-rust_binary = rule(
-    implementation = _rust_binary_impl,
-    attrs = {"srcs": attr.string_list(), "deps": attr.label_list()},
-    toolchains = ["rust"],
-)
+rust_library = rule(implementation = _rust_library_impl, attrs = _ATTRS,
+                    toolchains = ["//rules/rust:toolchain_type"])
+rust_binary = rule(implementation = _rust_binary_impl, attrs = _ATTRS,
+                   toolchains = ["//rules/rust:toolchain_type"], executable = True)
 "#;
 
 fn write_rust_fixture(sys: &dyn System, root: &str) {

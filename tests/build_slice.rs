@@ -116,7 +116,8 @@ impl System for RecordingFs {
 // out.txt as its output. A REAL .bzl impl run through the Starlark seam + the `write_file` builtin.
 const HELLO_RULES: &[u8] = b"NumberInfo = provider(\"NumberInfo\", fields = [\"x\"])\n\
 def _impl(ctx):\n\
-\x20   write_file(output = \"hello/out.txt\", content = \"hello\\n\")\n\
+\x20   out = ctx.actions.declare_file(\"out.txt\")\n\
+\x20   ctx.actions.write(output = out, content = \"hello\\n\")\n\
 \x20   return [NumberInfo(x = 1)]\n\
 my_rule = rule(implementation = _impl, attrs = {})\n";
 
